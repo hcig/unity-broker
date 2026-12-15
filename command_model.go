@@ -21,6 +21,12 @@ func ParseCommand(cmd []byte, source string) (*messages.Command, error) {
 // UpdateTimestamp replaces the command's Command.Timestamp to the current time and moves the original timestamp as
 // "orig_timestamp" field in the payload.
 func UpdateTimestamp(c *messages.Command) {
+	if c == nil {
+		return
+	}
+	if c.Payload == nil {
+		c.Payload = &messages.Payload{}
+	}
 	now := timestamppb.Now()
 	c.Payload.OrigTimestamp = c.Timestamp
 	c.Timestamp = now
@@ -40,15 +46,26 @@ func NewCommandHandler(nm *NetworkMgr) *CommandHandler {
 	return ch
 }
 
-// Register adds a handler for a command name.
+// Register adds a handler for a command name. Unknown names are ignored so a
+// typo cannot silently register a handler for the zero value command.
 func (ch *CommandHandler) Register(name string, fn func(*messages.Command, *CommandHandler) error) *CommandHandler {
-	ch.handlers[messages.CommandType(messages.CommandType_value[name])] = fn
+	if ch.handlers == nil {
+		ch.handlers = make(map[messages.CommandType]func(*messages.Command, *CommandHandler) error)
+	}
+	value, ok := messages.CommandType_value[name]
+	if !ok || fn == nil {
+		return ch
+	}
+	ch.handlers[messages.CommandType(value)] = fn
 	return ch
 }
 
 // Handle executes a Command for a specific command name handler. If no handler for the Command is registered, an error
 // is being returned.
 func (ch *CommandHandler) Handle(command *messages.Command) error {
+	if command == nil {
+		return fmt.Errorf("cannot handle nil command")
+	}
 	handler, found := ch.handlers[command.Command]
 	if !found {
 		return fmt.Errorf("could not find handler for '%s'", command.Command.String())

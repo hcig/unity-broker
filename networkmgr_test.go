@@ -64,7 +64,7 @@ func TestListenClientReceivesCommandAndSendsAck(t *testing.T) {
 		t.Fatal("command handler was not called")
 	}
 
-	conn.reader = bytes.NewReader(nil)
+	conn.Exhaust()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -138,7 +138,7 @@ func TestHandleClientAndClose(t *testing.T) {
 
 	nm.HandleClient(conn)
 	time.Sleep(20 * time.Millisecond)
-	if _, ok := nm.clients[conn.RemoteAddr().String()]; !ok {
+	if !nm.HasClient(conn.RemoteAddr().String()) {
 		t.Log("HandleClient did not record connection")
 	}
 

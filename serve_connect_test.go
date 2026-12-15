@@ -42,7 +42,7 @@ func TestBrokerServerServeRegistersClients(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if _, ok := nm.clients["pipe"]; ok {
+		if nm.HasClient("pipe") {
 			return
 		}
 		if time.Now().After(deadline) {

@@ -59,8 +59,14 @@ func TestParticipantsHandlerGetPostPatchAndErrors(t *testing.T) {
 
 	rr = httptest.NewRecorder()
 	ParticipantsHandler(rr, httptest.NewRequest(http.MethodPost, "/participants", bytes.NewBufferString(`{`)))
-	if rr.Code != http.StatusInternalServerError {
+	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("POST malformed status = %d", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	ParticipantsHandler(rr, httptest.NewRequest(http.MethodPost, "/participants", bytes.NewBufferString(`{"other":1}`)))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("POST missing participant status = %d", rr.Code)
 	}
 
 	rr = httptest.NewRecorder()
@@ -95,7 +101,7 @@ func TestTrialsHandlerGetPostPatchAndErrors(t *testing.T) {
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/trials?participant=bad", nil)
 	TrialsHandler(rr, req)
-	if rr.Code != http.StatusInternalServerError {
+	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid participant status = %d", rr.Code)
 	}
 
@@ -107,7 +113,7 @@ func TestTrialsHandlerGetPostPatchAndErrors(t *testing.T) {
 
 	rr = httptest.NewRecorder()
 	TrialsHandler(rr, httptest.NewRequest(http.MethodPatch, "/trials", bytes.NewBufferString(`{"trial":"x"`)))
-	if rr.Code != http.StatusInternalServerError {
+	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("PATCH malformed status = %d", rr.Code)
 	}
 

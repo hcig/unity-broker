@@ -6,19 +6,19 @@ import (
 )
 
 // RegisterCommands is the central point to register commands.
-func RegisterCommands() {
+func RegisterCommands(nm *NetworkMgr) {
 	// Echo cmd: Update timestamp and add original to the payload
-	netmgr.BrokerServer.Register(messages.CommandType_EchoCommand, EchoCommand)
+	nm.BrokerServer.Register(messages.CommandType_EchoCommand, EchoCommand)
 	// Disconnect from the broker
-	netmgr.BrokerServer.Register(messages.CommandType_DisconnectCommand, DisconnectCommand)
+	nm.BrokerServer.Register(messages.CommandType_DisconnectCommand, DisconnectCommand)
 	// Request broker information and general values
-	netmgr.BrokerServer.Register(messages.CommandType_GetCommand, GetCommand)
+	nm.BrokerServer.Register(messages.CommandType_GetCommand, GetCommand)
 	// Set broker information and general values
-	netmgr.BrokerServer.Register(messages.CommandType_SetCommand, SetCommand)
+	nm.BrokerServer.Register(messages.CommandType_SetCommand, SetCommand)
 	// Set broker information and general values
-	netmgr.BrokerServer.Register(messages.CommandType_UpdateCommand, UpdateCommand)
+	nm.BrokerServer.Register(messages.CommandType_UpdateCommand, UpdateCommand)
 	// Send a message to every listening component
-	netmgr.BrokerServer.Register(messages.CommandType_MsgCommand, MsgCommand)
+	nm.BrokerServer.Register(messages.CommandType_MsgCommand, MsgCommand)
 }
 
 // EchoCommand is the Command for "echo".

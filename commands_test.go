@@ -75,7 +75,7 @@ func TestRegisterCommands(t *testing.T) {
 	restore := withNetMgr(nm)
 	defer restore()
 
-	RegisterCommands()
+	RegisterCommands(nm)
 	if len(nm.BrokerServer.handlers) != 6 {
 		t.Fatalf("registered handlers = %d", len(nm.BrokerServer.handlers))
 	}

@@ -34,10 +34,19 @@ func newMemoryConn(addr string, script []byte) *memoryConn {
 }
 
 func (c *memoryConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.reader == nil {
 		return 0, io.EOF
 	}
 	return c.reader.Read(p)
+}
+
+// Exhaust makes subsequent reads return io.EOF.
+func (c *memoryConn) Exhaust() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reader = bytes.NewReader(nil)
 }
 
 func (c *memoryConn) Write(p []byte) (int, error) {
@@ -147,6 +156,16 @@ func withNetMgr(nm *NetworkMgr) func() {
 	netmgr = nm
 	return func() {
 		netmgr = prev
+	}
+}
+
+// tsConfigForTest clears the global timescale configuration and returns a
+// function restoring the previous value.
+func tsConfigForTest() func() {
+	prev := persistence.TSConfig
+	persistence.TSConfig = nil
+	return func() {
+		persistence.TSConfig = prev
 	}
 }
 

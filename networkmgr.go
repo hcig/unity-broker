@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
+	"time"
 	messages "viveSyncBroker/pb"
 	"viveSyncBroker/persistence"
 
@@ -21,13 +23,21 @@ var (
 	PlainMode = true
 )
 
+// writeTimeout bounds a single write to a client so a stalled client cannot
+// block the broker forever.
+const writeTimeout = 10 * time.Second
+
 type NetworkMgr struct {
 	conn              net.Listener
 	Pubsub            *Pubsub
 	BrokerServer      *BrokerServer
 	Persist           persistence.Handler
 	ShutdownCompleted chan bool
-	clients           map[string]net.Conn
+
+	clientsMu sync.Mutex
+	clients   map[string]net.Conn
+	sendMu    sync.Mutex
+	closeOnce sync.Once
 }
 
 func NewNetworkMgr() *NetworkMgr {
@@ -45,35 +55,36 @@ func NewNetworkMgr() *NetworkMgr {
 }
 
 func (nm *NetworkMgr) Connect() error {
-	var err error
+	var (
+		ln  net.Listener
+		err error
+	)
 	// gRPC Connection
 	if os.Getenv("BROKER_SSL") == "true" {
-		cer, err := tls.LoadX509KeyPair("certs/server.crt", "certs/server.key")
-		if err != nil {
-			return err
+		cer, cerr := tls.LoadX509KeyPair("certs/server.crt", "certs/server.key")
+		if cerr != nil {
+			return cerr
 		}
-		nm.conn, err = tls.Listen(
+		ln, err = tls.Listen(
 			"tcp4",
 			"0.0.0.0:"+os.Getenv("BROKER_PORT"),
 			&tls.Config{
 				Certificates: []tls.Certificate{cer},
 			},
 		)
-		if err != nil {
-			return err
-		}
 	} else {
-		nm.conn, err = net.Listen(
+		ln, err = net.Listen(
 			"tcp4",
 			"0.0.0.0:"+os.Getenv("BROKER_PORT"),
 		)
-		if err != nil {
-			return err
-		}
 	}
+	if err != nil {
+		return err
+	}
+	nm.conn = ln
 	nm.BrokerServer = NewBrokerServer(nm)
-	RegisterCommands()
-	go nm.BrokerServer.Serve()
+	RegisterCommands(nm)
+	go nm.BrokerServer.serve(ln)
 	go nm.Publish()
 	log.Println("Protobuf/TCP: Listening on Port " + os.Getenv("BROKER_PORT"))
 
@@ -91,11 +102,50 @@ func (nm *NetworkMgr) Connect() error {
 	r.HandleFunc("/timeseries/{part}/{trial}", RTimeseriesQueryHandler)
 
 	log.Println("REST: Listening on Port " + os.Getenv("REST_PORT"))
-	return http.ListenAndServe("0.0.0.0:"+os.Getenv("REST_PORT"), router)
+	server := &http.Server{
+		Addr:              "0.0.0.0:" + os.Getenv("REST_PORT"),
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return server.ListenAndServe()
+}
+
+func (nm *NetworkMgr) addClient(conn net.Conn) {
+	nm.clientsMu.Lock()
+	defer nm.clientsMu.Unlock()
+	if nm.clients == nil {
+		nm.clients = make(map[string]net.Conn)
+	}
+	nm.clients[conn.RemoteAddr().String()] = conn
+}
+
+func (nm *NetworkMgr) removeClient(addr string) {
+	nm.clientsMu.Lock()
+	defer nm.clientsMu.Unlock()
+	delete(nm.clients, addr)
+}
+
+// ClientCount returns the number of currently connected clients.
+func (nm *NetworkMgr) ClientCount() int {
+	nm.clientsMu.Lock()
+	defer nm.clientsMu.Unlock()
+	return len(nm.clients)
+}
+
+// HasClient reports whether a client with the given remote address is
+// currently connected.
+func (nm *NetworkMgr) HasClient(addr string) bool {
+	nm.clientsMu.Lock()
+	defer nm.clientsMu.Unlock()
+	_, ok := nm.clients[addr]
+	return ok
 }
 
 func (nm *NetworkMgr) HandleClient(conn net.Conn) {
-	nm.clients[conn.RemoteAddr().String()] = conn
+	if conn == nil {
+		return
+	}
+	nm.addClient(conn)
 	go nm.ListenClient(conn)
 }
 
@@ -104,18 +154,20 @@ func (nm *NetworkMgr) ListenClient(conn net.Conn) {
 	// If new client is joining, add and subscribe
 	nm.Pubsub.Subscribe(PubSubTopicBasic, conn)
 	cSrc := conn.RemoteAddr().String()
-	for !nm.Pubsub.closed {
+	defer func() {
+		nm.Pubsub.Unsubscribe(PubSubTopicBasic, cSrc)
+		nm.removeClient(cSrc)
+	}()
+	for !nm.Pubsub.IsClosed() {
 		cmd := &messages.Command{}
-		err := protodelim.UnmarshalFrom(reader, cmd)
+		err := readDelimited(reader, cmd)
 		if err == io.EOF {
-			log.Println("Client closed conenction", err)
-			nm.Pubsub.Unsubscribe(PubSubTopicBasic, cSrc)
-			delete(nm.clients, cSrc)
+			log.Println("Client closed connection", err)
 			return
 		}
 		if err != nil {
 			log.Println("Failed to read command:", err)
-			continue
+			return
 		}
 		cmd.Source = cSrc
 		ack, err := nm.BrokerServer.ReceiveCommand(cmd)
@@ -123,11 +175,19 @@ func (nm *NetworkMgr) ListenClient(conn net.Conn) {
 			log.Println("Failed to execute command:", err)
 			continue
 		}
-		go nm.SendClient(conn, ack)
+		if ack != nil {
+			nm.SendClient(conn, ack)
+		}
 	}
 }
 
 func (nm *NetworkMgr) SendClient(conn net.Conn, message proto.Message) {
+	if conn == nil || message == nil {
+		return
+	}
+	nm.sendMu.Lock()
+	defer nm.sendMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := protodelim.MarshalTo(conn, message)
 	if err != nil {
 		log.Println("Failed to marshal message:", err)
@@ -140,29 +200,63 @@ func (nm *NetworkMgr) Broadcast(com *messages.Command) {
 }
 
 func (nm *NetworkMgr) Publish() {
-	for !nm.Pubsub.closed {
+	for {
+		if nm.Pubsub.IsClosed() {
+			return
+		}
 		select {
+		case <-nm.Pubsub.Done():
+			return
 		case <-nm.Pubsub.HasMessages:
-			for _, clients := range nm.Pubsub.subs {
-				clients.Range(func(k interface{}, c interface{}) bool {
-					client := c.(*RemoteClient)
-					select {
-					case msg := <-client.Chan:
-						_, err := protodelim.MarshalTo(client.Client, msg)
-						if err != nil {
-							log.Printf("Error sending to Client %s: %v", client.Client.RemoteAddr().String(), err)
-						}
-					default:
-					}
-					return true
-				})
+			for _, client := range nm.Pubsub.Clients() {
+				nm.dispatchClient(client)
 			}
 		}
 	}
 }
 
+// dispatchClient writes all queued messages for a client, stopping when the
+// queue is empty or the client channel is closed.
+func (nm *NetworkMgr) dispatchClient(client *RemoteClient) {
+	for {
+		select {
+		case msg, ok := <-client.Chan:
+			if !ok {
+				return
+			}
+			if msg == nil {
+				continue
+			}
+			nm.SendClient(client.Client, msg)
+		default:
+			return
+		}
+	}
+}
+
 func (nm *NetworkMgr) Close() {
-	nm.Pubsub.Close()
-	_ = nm.conn.Close()
-	nm.ShutdownCompleted <- true
+	nm.closeOnce.Do(func() {
+		if nm.Pubsub != nil {
+			nm.Pubsub.Close()
+		}
+		if nm.conn != nil {
+			_ = nm.conn.Close()
+		}
+		nm.clientsMu.Lock()
+		clients := make([]net.Conn, 0, len(nm.clients))
+		for _, conn := range nm.clients {
+			clients = append(clients, conn)
+		}
+		nm.clients = make(map[string]net.Conn)
+		nm.clientsMu.Unlock()
+		for _, conn := range clients {
+			_ = conn.Close()
+		}
+		if nm.ShutdownCompleted != nil {
+			select {
+			case nm.ShutdownCompleted <- true:
+			default:
+			}
+		}
+	})
 }

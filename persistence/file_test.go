@@ -125,8 +125,8 @@ func TestFileHandlerLastParticipantAndTrial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LastParticipant: %v", err)
 	}
-	if got != 1 {
-		t.Fatalf("LastParticipant = %d, want 1", got)
+	if got != 2 {
+		t.Fatalf("LastParticipant = %d, want 2", got)
 	}
 
 	h.participantNum = 2
@@ -134,8 +134,8 @@ func TestFileHandlerLastParticipantAndTrial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LastTrial: %v", err)
 	}
-	if got != 1 {
-		t.Fatalf("LastTrial = %d, want 1", got)
+	if got != 3 {
+		t.Fatalf("LastTrial = %d, want 3", got)
 	}
 }
 

@@ -38,8 +38,8 @@ func TestBrokerServerRegisterReceiveAndMissingHandler(t *testing.T) {
 	}
 
 	ack, err = srv.ReceiveCommand(&messages.Command{Source: "source", Command: messages.CommandType_MsgCommand})
-	if err != nil || ack != nil {
-		t.Fatalf("missing handler should return nil,nil, got %#v %v", ack, err)
+	if err == nil || ack != nil {
+		t.Fatalf("missing handler should return nil,error, got %#v %v", ack, err)
 	}
 }
 
