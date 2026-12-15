@@ -1,9 +1,10 @@
 package main
 
 import (
-	"google.golang.org/protobuf/proto"
 	"net"
 	"sync"
+
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -23,6 +24,7 @@ type Pubsub struct {
 	subs        map[string]*sync.Map
 	closed      bool
 	HasMessages chan bool
+	done        chan struct{}
 }
 
 // NewPubsub creates a new Pubsub.
@@ -32,13 +34,34 @@ func NewPubsub(nm *NetworkMgr) *Pubsub {
 	ps.subs = make(map[string]*sync.Map)
 	ps.subs[PubSubTopicBasic] = &sync.Map{}
 	ps.HasMessages = make(chan bool, 16)
+	ps.done = make(chan struct{})
 	return ps
+}
+
+// Done is closed when the Pubsub is closed.
+func (ps *Pubsub) Done() <-chan struct{} {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.done
+}
+
+// IsClosed reports whether the Pubsub has been closed.
+func (ps *Pubsub) IsClosed() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.closed
 }
 
 // Subscribe a client to a topic.
 func (ps *Pubsub) Subscribe(topic string, client net.Conn) {
+	if client == nil {
+		return
+	}
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	if ps.closed {
+		return
+	}
 	if ps.subs[topic] == nil {
 		ps.subs[topic] = &sync.Map{}
 	}
@@ -67,17 +90,38 @@ func (ps *Pubsub) Publish(topic string, msg proto.Message) {
 }
 
 // PublishWithOptions publishes s message to a topic with a config if encryption should be used.
+// Delivery is best-effort: clients whose queue is full are skipped so a slow
+// client cannot block the broker.
 func (ps *Pubsub) PublishWithOptions(topic string, msg proto.Message) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.closed {
 		return
 	}
-	ps.subs[topic].Range(func(k interface{}, client interface{}) bool {
-		client.(*RemoteClient).Chan <- msg
-		ps.HasMessages <- true
+	subs := ps.subs[topic]
+	if subs == nil {
+		return
+	}
+	subs.Range(func(k interface{}, client interface{}) bool {
+		rc, ok := client.(*RemoteClient)
+		if !ok || rc == nil || rc.Chan == nil {
+			return true
+		}
+		select {
+		case rc.Chan <- msg:
+			ps.signal()
+		default:
+		}
 		return true
 	})
+}
+
+// signal notifies the publisher loop without blocking.
+func (ps *Pubsub) signal() {
+	select {
+	case ps.HasMessages <- true:
+	default:
+	}
 }
 
 // Unicast sends a message to a client
@@ -92,17 +136,57 @@ func (ps *Pubsub) UnicastWithOptions(clientName string, msg proto.Message) {
 	if ps.closed {
 		return
 	}
-	client, _ := ps.subs[PubSubTopicBasic].Load(clientName)
-	client.(*RemoteClient).Chan <- msg
-	ps.HasMessages <- true
+	subs := ps.subs[PubSubTopicBasic]
+	if subs == nil {
+		return
+	}
+	value, ok := subs.Load(clientName)
+	if !ok {
+		return
+	}
+	client, ok := value.(*RemoteClient)
+	if !ok || client == nil || client.Chan == nil {
+		return
+	}
+	select {
+	case client.Chan <- msg:
+		ps.signal()
+	default:
+	}
+}
+
+// Clients returns a snapshot of all subscribed clients. The caller may use the
+// returned values without holding the Pubsub lock.
+func (ps *Pubsub) Clients() []*RemoteClient {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	var clients []*RemoteClient
+	for _, subs := range ps.subs {
+		if subs == nil {
+			continue
+		}
+		subs.Range(func(k interface{}, c interface{}) bool {
+			if rc, ok := c.(*RemoteClient); ok && rc != nil {
+				clients = append(clients, rc)
+			}
+			return true
+		})
+	}
+	return clients
 }
 
 func (ps *Pubsub) GetClients() []string {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	var clients []string
-	ps.subs[PubSubTopicBasic].Range(func(k interface{}, c interface{}) bool {
-		clients = append(clients, k.(string))
+	subs := ps.subs[PubSubTopicBasic]
+	if subs == nil {
+		return clients
+	}
+	subs.Range(func(k interface{}, c interface{}) bool {
+		if s, ok := k.(string); ok {
+			clients = append(clients, s)
+		}
 		return true
 	})
 	return clients
@@ -112,13 +196,22 @@ func (ps *Pubsub) GetClients() []string {
 func (ps *Pubsub) Close() {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if !ps.closed {
-		ps.closed = true
-		for _, clients := range ps.subs {
-			clients.Range(func(k interface{}, c interface{}) bool {
-				close(c.(*RemoteClient).Chan)
-				return true
-			})
+	if ps.closed {
+		return
+	}
+	ps.closed = true
+	if ps.done != nil {
+		close(ps.done)
+	}
+	for _, clients := range ps.subs {
+		if clients == nil {
+			continue
 		}
+		clients.Range(func(k interface{}, c interface{}) bool {
+			if rc, ok := c.(*RemoteClient); ok && rc != nil && rc.Chan != nil {
+				close(rc.Chan)
+			}
+			return true
+		})
 	}
 }

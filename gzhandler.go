@@ -3,9 +3,18 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
-	"io/ioutil"
+	"errors"
+	"io"
 	"sync"
 )
+
+// MaxUnpackedSize limits how many bytes a single gzip message may expand to.
+// It protects the broker against decompression bombs sent by a client.
+const MaxUnpackedSize = 64 << 20 // 64 MiB
+
+// ErrUnpackedTooLarge is returned when a compressed message expands beyond
+// MaxUnpackedSize.
+var ErrUnpackedTooLarge = errors.New("unpacked message exceeds size limit")
 
 // GzHandler represents a middleware to gzip the messages for transmission
 type GzHandler struct {
@@ -31,6 +40,10 @@ func (gh *GzHandler) cleanup() {
 // Pack gzips a message and returns the resulting byte slice
 func (gh *GzHandler) Pack(data []byte) ([]byte, error) {
 	gh.mu.Lock()
+	if gh.gw == nil || gh.writeBuffer == nil {
+		gh.mu.Unlock()
+		return nil, errors.New("gz handler not set up")
+	}
 	_, err := gh.gw.Write(data)
 	if err != nil {
 		gh.cleanup()
@@ -46,10 +59,20 @@ func (gh *GzHandler) Pack(data []byte) ([]byte, error) {
 }
 
 // Unpack unzips a message using gzip and returns the plain message as byte slice.
+// At most MaxUnpackedSize bytes are returned; larger messages yield
+// ErrUnpackedTooLarge.
 func (gh *GzHandler) Unpack(data []byte) (result []byte, err error) {
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	return ioutil.ReadAll(reader)
+	defer reader.Close()
+	result, err = io.ReadAll(io.LimitReader(reader, MaxUnpackedSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(result) > MaxUnpackedSize {
+		return nil, ErrUnpackedTooLarge
+	}
+	return result, nil
 }

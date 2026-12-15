@@ -75,9 +75,30 @@ func TestRegisterCommands(t *testing.T) {
 	restore := withNetMgr(nm)
 	defer restore()
 
-	RegisterCommands()
+	RegisterCommands(nm)
 	if len(nm.BrokerServer.handlers) != 6 {
 		t.Fatalf("registered handlers = %d", len(nm.BrokerServer.handlers))
+	}
+}
+
+func TestEchoCommandPersistenceErrorBranch(t *testing.T) {
+	fake := &fakeHandler{addEntryErr: errors.New("boom")}
+	nm := &NetworkMgr{
+		Pubsub:       NewPubsub(nil),
+		Persist:      fake,
+		BrokerServer: NewBrokerServer(nil),
+	}
+	restore := withNetMgr(nm)
+	defer restore()
+
+	if err := EchoCommand(&messages.Command{Source: "src", Payload: &messages.Payload{}}); err == nil {
+		t.Fatal("EchoCommand should surface persistence error")
+	}
+	if err := UpdateCommand(&messages.Command{Source: "src", Payload: &messages.Payload{}}); err == nil {
+		t.Fatal("UpdateCommand should surface persistence error")
+	}
+	if err := MsgCommand(&messages.Command{Source: "src", Payload: &messages.Payload{}}); err == nil {
+		t.Fatal("MsgCommand should surface persistence error")
 	}
 }
 

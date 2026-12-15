@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -106,6 +107,8 @@ type TimescaleHandler struct {
 	ctx        context.Context
 	connection *pgxpool.Pool
 	writeChan  chan JsonEvent
+	done       chan struct{}
+	closeOnce  sync.Once
 
 	prefix      string
 	participant int
@@ -137,6 +140,7 @@ func (h *TimescaleHandler) Init() error {
 		return fmt.Errorf("trials: %v", err)
 	}
 	h.writeChan = make(chan JsonEvent)
+	h.done = make(chan struct{})
 	go h.persistRoutine()
 	return nil
 }
@@ -166,7 +170,14 @@ func (h *TimescaleHandler) connect(global bool) error {
 }
 
 func (h *TimescaleHandler) Close() error {
-	h.connection.Close()
+	h.closeOnce.Do(func() {
+		if h.done != nil {
+			close(h.done)
+		}
+		if h.connection != nil {
+			h.connection.Close()
+		}
+	})
 	return nil
 }
 
@@ -176,16 +187,21 @@ func (h *TimescaleHandler) SetPrefix(prefix string) error {
 }
 
 func (h *TimescaleHandler) LastParticipant() (int, error) {
-	qry := fmt.Sprintf(`SELECT MAX(id) FROM %s;`, h.tbl(DbParticipantTableName))
+	qry := fmt.Sprintf(`SELECT COALESCE(MAX(id), 0) FROM %s;`, h.tbl(DbParticipantTableName))
 	rows, err := h.connection.Query(h.ctx, qry)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		err = rows.Scan(&h.participant)
+		if err = rows.Scan(&h.participant); err != nil {
+			return 0, err
+		}
 	}
-	return h.participant, err
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return h.participant, nil
 }
 
 func (h *TimescaleHandler) SetParticipant(participant int) error {
@@ -222,9 +238,14 @@ func (h *TimescaleHandler) LastTrial() (int, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		err = rows.Scan(&h.trial)
+		if err = rows.Scan(&h.trial); err != nil {
+			return 0, err
+		}
 	}
-	return h.trial, err
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return h.trial, nil
 }
 
 func (h *TimescaleHandler) SetTrial(trial int) error {
@@ -268,18 +289,21 @@ func (h *TimescaleHandler) persistRoutine() {
 	log.Println("Start persistence routine")
 	qry := fmt.Sprintf(DBInsertStatement, h.tbl(DbTrialTableName))
 	for {
-		buf := <-h.writeChan
-		if _, err := h.connection.Exec(
-			h.ctx,
-			qry,
-			time.Now(),
-			h.participant,
-			h.trial,
-			buf,
-		); err != nil {
-			log.Printf("Error on Part %d, Trial %d: %v\n", h.participant, h.trial, err)
+		select {
+		case <-h.done:
+			return
+		case buf := <-h.writeChan:
+			if _, err := h.connection.Exec(
+				h.ctx,
+				qry,
+				time.Now(),
+				h.participant,
+				h.trial,
+				buf,
+			); err != nil {
+				log.Printf("Error on Part %d, Trial %d: %v\n", h.participant, h.trial, err)
+			}
 		}
-
 	}
 }
 
@@ -288,11 +312,19 @@ func (h *TimescaleHandler) AddEntry(id string, msg proto.Message) error {
 	if err != nil {
 		return err
 	}
-	h.writeChan <- JsonEvent{
+	event := JsonEvent{
 		Id:      id,
 		Message: string(buf),
 	}
-	return nil
+	if h.writeChan == nil {
+		return errors.New("timescale persistence is not initialized")
+	}
+	select {
+	case h.writeChan <- event:
+		return nil
+	case <-h.done:
+		return errors.New("timescale persistence is closed")
+	}
 }
 
 func (h *TimescaleHandler) GetTrialQuery() string {
@@ -313,13 +345,23 @@ func (h *TimescaleHandler) verifyDatabase() error {
 		qry,
 		dbName,
 	)
-	defer rows.Close()
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
 	for rows.Next() {
 		if err = rows.Scan(&dbExists); err != nil {
-			tx.Rollback(ctx)
+			rows.Close()
+			_ = tx.Rollback(ctx)
 			return err
 		}
 	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	rows.Close()
 	if !dbExists {
 		// Create Database
 		qry = fmt.Sprintf(
@@ -328,7 +370,7 @@ func (h *TimescaleHandler) verifyDatabase() error {
 			os.Getenv("PERSIST_TIMESCALE_USERNAME"),
 		)
 		if _, err = h.connection.Exec(h.ctx, qry); err != nil {
-			tx.Rollback(ctx)
+			_ = tx.Rollback(ctx)
 			return err
 		}
 	}

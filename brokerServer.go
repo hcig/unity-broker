@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"viveSyncBroker/pb"
@@ -21,13 +24,24 @@ func NewBrokerServer(nm *NetworkMgr) *BrokerServer {
 	}
 }
 
+// Serve accepts clients from the network manager's listener.
 func (s *BrokerServer) Serve() {
+	if s.nm == nil || s.nm.conn == nil {
+		return
+	}
+	s.serve(s.nm.conn)
+}
+
+// serve accepts clients from ln until the listener is closed.
+func (s *BrokerServer) serve(ln net.Listener) {
 	defer s.nm.Close()
-	// Broker Server main loop
 	for {
-		conn, err := s.nm.conn.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
-			fmt.Printf("Error receiving: %v\n", err)
+			if !errors.Is(err, net.ErrClosed) {
+				fmt.Printf("Error receiving: %v\n", err)
+			}
+			return
 		}
 		if conn != nil {
 			go s.nm.HandleClient(conn)
@@ -36,15 +50,16 @@ func (s *BrokerServer) Serve() {
 }
 
 func (s *BrokerServer) ReceiveCommand(cmd *messages.Command) (*messages.Ack, error) {
+	if cmd == nil {
+		return nil, fmt.Errorf("cannot receive nil command")
+	}
 	hdl, found := s.handlers[cmd.Command]
 	if !found {
-		fmt.Printf("Could not find command handler for %s\n", cmd.Command)
-		return nil, nil
+		return nil, fmt.Errorf("no handler registered for command %s", cmd.Command)
 	}
 	go func() {
-		err := hdl(cmd)
-		if err != nil {
-			fmt.Printf("Error on handler handler for %s: %v\n", cmd.Command, err)
+		if err := hdl(cmd); err != nil {
+			fmt.Printf("Error on handler for %s: %v\n", cmd.Command, err)
 		}
 	}()
 	return &messages.Ack{
@@ -58,5 +73,11 @@ func (s *BrokerServer) RequestCommand(context.Context, *messages.Command) (*mess
 }
 
 func (s *BrokerServer) Register(t messages.CommandType, cmd func(com *messages.Command) error) {
+	if cmd == nil {
+		return
+	}
+	if s.handlers == nil {
+		s.handlers = make(map[messages.CommandType]func(com *messages.Command) error)
+	}
 	s.handlers[t] = cmd
 }
